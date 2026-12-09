@@ -83,6 +83,11 @@ const _rows = {
   'pet-overlay-shows',
   'pet-overlay-framing',
   'auto-safe',
+  'saf-workspace-share',
+  'saf-root-maintenance',
+  'saf-open-documents-ui',
+  'feel-sounds',
+  'feel-launch-sound',
 };
 
 final _zh = lookupL10n(AppLocale.zhCN);

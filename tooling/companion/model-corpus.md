@@ -16,8 +16,20 @@ is needed. The JSON has a developer-report format, not the App adapter format.
 ## Exact code and input provenance
 
 The default stage is `app/assets/companion/stage.js`, pinned to the reviewed
-SHA-256 `57e6a570f6b51b091fcf3f649e47c2003a0c6ab85d459b77042a301aec1e37c1`
-(the Workshop cover pass adds a one-shot render mode outside the replayed slice.
+SHA-256 `ffbeb8756dc579d94ca0c28c1d4cdddfb86c5cc0f90ceb12cc2806c81f55c2ef`
+(the full log's window centres her on what it shows of her, without her
+sideways drift, and takes the person's move and zoom of her in it, outside the
+replayed `STANDARD`…`encodePath` slice). The stage before it,
+`ca5dbcc95cc5893bf7f22acfda957e7e85af34a25429f2e1b093cc3e108cee0c`, had that window frame her upper
+half and, settled there, draw at thirty with the water at rest.
+The stage before that, `ee971faa135034715c04648a8c25182ca7257ee1e06ddfb01904e7b2532e52ae`,
+had the GPU idle pass cap a low-budget float window at 2x and reread its bounds
+less often, outside the replayed `STANDARD`…`encodePath` slice.
+The previous stage `bb440a9208644b20a13b263703042a69d2b0666c708e66954d4597664a1b7fb6`
+added `backdrop=custom` / `stage.command({type: 'backdrop'})`
+outside the replayed `STANDARD`…`encodePath` slice.
+The previous stage `23630d8eeb0c2ce2cc414b25de6c6c4de60a80c08a5812666a0d9ea43c5afceb` added
+the Workshop cover pass's one-shot render mode outside the replayed slice.
 The previous stage `298b4fda879242c21220e653af74857b209bec7160eb51c3fab86ff019d41927` contained
 the companion performance pass: render rate, the water's motion and the float
 window's bounds; then dropping the redundant parameter snapshot in `tick` and the

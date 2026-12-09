@@ -5,6 +5,8 @@ import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import io.github.ccch1mneyyy.dsh_app.files.saf.RootMaintenanceActiveException
+import io.github.ccch1mneyyy.dsh_app.files.saf.SafDocumentsUi
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
@@ -15,6 +17,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import android.provider.Settings
+import io.github.ccch1mneyyy.dsh_app.MainActivity
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -38,7 +41,8 @@ class RuntimePlugin :
     private var sink: RuntimeController.EventSink? = null
     private var activity: ActivityPluginBinding? = null
     private var pendingStorageResult: MethodChannel.Result? = null
-    private var pendingLocationResult: MethodChannel.Result? = null
+    private var pendingLocationResult: (() -> Unit)? = null
+    private var remoteCoarseRequested = false
     private val protection get() = AndroidBackgroundProtection.get(appContext)
     private var managedSkillOwner: ManagedSkillOwner? = null
     @Volatile private var diagnosticsAttached = false
@@ -128,7 +132,9 @@ class RuntimePlugin :
                 }
                 result.success(null)
             }
-            "install" -> {
+            "install" -> synchronized(controller) {
+                // Reserve the same monitor as maintenance before starting its foreground service.
+                if (controller.rootMaintenanceBlocksRuntime()) return result.error("root_maintenance_active", null, null)
                 // A second call must not end the running unpack's foreground service.
                 if (controller.phase == RuntimeController.Phase.INSTALLING) return result.error("install_busy", null, null)
                 val intent = Intent(appContext, DshService::class.java).setAction(DshService.ACTION_INSTALL)
@@ -140,19 +146,23 @@ class RuntimePlugin :
                         Intent(appContext, DshService::class.java).setAction(DshService.ACTION_INSTALL_DONE)
                             .putExtra(DshService.EXTRA_INSTALL_OK, error == null),
                     )
-                    if (error == null) result.success(null) else result.error("install_failed", error.message, null)
+                    if (error == null) result.success(null) else result.error(runtimeErrorCode(error, "install_failed"), error.message, null)
                 }
             }
             "start" -> {
                 val env = (call.argument<Map<String, Any?>>("env") ?: emptyMap())
                     .mapNotNull { (k, v) -> v?.toString()?.let { k to it } }.toMap()
-                controller.start(
-                    env,
-                    phoneStorage = call.argument<Boolean>("phoneStorage") == true,
-                    mode = call.argument<String>("mode"),
-                    visualReplies = call.argument<Boolean>("visualReplies") != false,
-                )
-                result.success(null)
+                try {
+                    controller.start(
+                        env,
+                        phoneStorage = call.argument<Boolean>("phoneStorage") == true,
+                        mode = call.argument<String>("mode"),
+                        visualReplies = call.argument<Boolean>("visualReplies") != false,
+                    )
+                    result.success(null)
+                } catch (error: RootMaintenanceActiveException) {
+                    result.error("root_maintenance_active", error.message, null)
+                }
             }
             "stop" -> {
                 controller.stop()
@@ -161,15 +171,15 @@ class RuntimePlugin :
             "getLogs" -> result.success(controller.recentLogs(call.argument<Int>("lines") ?: 500))
             "getLogSnapshot" -> result.success(controller.logSnapshot((call.argument<Int>("lines") ?: 300).coerceIn(0, 2000)))
             "reset" -> controller.reset(ResetKeep.fromWire(call.argument<List<String>>("keep").orEmpty())) { error ->
-                if (error == null) result.success(null) else result.error("reset_failed", error.message, null)
+                if (error == null) result.success(null) else result.error(runtimeErrorCode(error, "reset_failed"), error.message, null)
             }
             "lastKnownGood" -> controller.lastKnownGoodStatus { result.success(it) }
             "restoreLastKnownGood" -> controller.restoreLastKnownGood { plan, error ->
-                if (error == null) result.success(plan) else result.error(if (error is RuntimeNotStoppedException) "runtime_not_stopped" else "restore_failed", error.message, null)
+                if (error == null) result.success(plan) else result.error(runtimeErrorCode(error, "restore_failed"), error.message, null)
             }
             "safePreflight" -> controller.safePreflight { result.success(it) }
             "moveAside" -> controller.moveAside(call.argument<List<String>>("paths") ?: emptyList()) { moved, error ->
-                if (error == null) result.success(moved) else result.error(if (error is RuntimeNotStoppedException) "runtime_not_stopped" else "move_failed", error.message, null)
+                if (error == null) result.success(moved) else result.error(runtimeErrorCode(error, "move_failed"), error.message, null)
             }
             "clearFailure" -> {
                 controller.clearFailure()
@@ -190,6 +200,25 @@ class RuntimePlugin :
                         null,
                     )
                 }
+            }
+            "setWorkspaceShare", "setRootMaintenance" -> {
+                val enabled = (call.arguments as? Map<*, *>)?.get("enabled") as? Boolean
+                if (enabled == null) result.error("saf_share_invalid", "enabled must be a boolean", null)
+                else {
+                    val done: (Throwable?) -> Unit = { error ->
+                        if (error == null) result.success(null)
+                        else result.error(runtimeErrorCode(error, "saf_share_save_failed"), error.message, null)
+                    }
+                    if (call.method == "setWorkspaceShare") controller.setWorkspaceShare(enabled, done)
+                    else controller.setRootMaintenance(enabled, done)
+                }
+            }
+            "openDocumentsUi" -> {
+                val raw = (call.arguments as? Map<*, *>)?.get("scope")
+                val scope = raw ?: "workspace"
+                if (scope != "workspace" && scope != "rootfs") {
+                    result.error("saf_share_invalid", "unknown document scope", null)
+                } else result.success(SafDocumentsUi.open(appContext, activity?.activity, scope as String))
             }
             "setDirectEngine" -> {
                 try {
@@ -243,6 +272,12 @@ class RuntimePlugin :
             }
             else -> result.notImplemented()
         }
+    }
+
+    private fun runtimeErrorCode(error: Throwable, fallback: String): String = when (error) {
+        is RootMaintenanceActiveException -> "root_maintenance_active"
+        is RuntimeNotStoppedException -> "runtime_not_stopped"
+        else -> fallback
     }
 
     /** The system's "ignore battery optimizations" dialog, else the closest settings page that opens. */
@@ -320,18 +355,39 @@ class RuntimePlugin :
             result.success(protection.status())
             return
         }
+        requestCoarseLocation(host, { result.success(protection.status()) }, { result.error(it, null, null) })
+    }
+
+    /** Called by a foreground settings action, never by a preference update or the service. */
+    internal fun requestRemoteLocation(result: MethodChannel.Result) {
+        val host = activity?.activity ?: return result.success(false)
+        if (!MainActivity.inForeground || pendingLocationResult != null) return result.success(false)
+
+        fun isReady() = protection.hasBackgroundLocation() && protection.locationEnabledInSystem
+        val hasCoarse = protection.hasCoarseLocation()
+        val hasBackground = protection.hasBackgroundLocation()
+        if (isReady()) return result.success(true)
+        if (hasCoarse || remoteCoarseRequested && !host.shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            // Launching settings does not mean permission has already been granted.
+            openLocationSettings(host, locationDisabled = hasBackground)
+            return result.success(false)
+        }
+        requestCoarseLocation(host, {
+            remoteCoarseRequested = true
+            result.success(isReady())
+        }, { result.success(false) })
+    }
+
+    private fun requestCoarseLocation(host: Activity, onFinished: () -> Unit, onError: (String) -> Unit) {
         // With target 28, the system may offer background access as part of the coarse request.
         // Otherwise the user can grant it separately in the app's system settings.
-        if (pendingLocationResult != null) {
-            result.error("location_request_pending", null, null)
-            return
-        }
-        pendingLocationResult = result
+        if (pendingLocationResult != null) return onError("location_request_pending")
+        pendingLocationResult = onFinished
         try {
             host.requestPermissions(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION), LOCATION_REQUEST)
         } catch (_: RuntimeException) {
             pendingLocationResult = null
-            result.error("location_request_failed", null, null)
+            onError("location_request_failed")
         }
     }
 
@@ -339,12 +395,16 @@ class RuntimePlugin :
         val pending = pendingLocationResult ?: return
         pendingLocationResult = null
         protection.refresh()
-        pending.success(protection.status())
+        pending()
     }
 
     private fun openBackgroundProtectionSettings(): Boolean {
         val host = activity?.activity ?: return false
-        val intent = if (protection.status()["error"] == AndroidBackgroundProtection.LOCATION_DISABLED) {
+        return openLocationSettings(host, protection.status()["error"] == AndroidBackgroundProtection.LOCATION_DISABLED)
+    }
+
+    private fun openLocationSettings(host: Activity, locationDisabled: Boolean): Boolean {
+        val intent = if (locationDisabled) {
             Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
         } else Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${appContext.packageName}"))
         return runCatching { host.startActivity(intent) }.isSuccess

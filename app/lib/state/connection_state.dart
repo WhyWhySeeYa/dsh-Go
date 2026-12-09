@@ -285,14 +285,16 @@ void _observeRemoteLink(Ref ref, HostLink link, HostKind kind) {
 }
 
 /// Status of a host's link for the UI (idle for 本机).
-final hostLinkStatusProvider = StreamProvider.autoDispose.family<HostLinkStatus, HostRef>((ref, host) async* {
+final hostLinkStatusProvider = StreamProvider.autoDispose.family<HostLinkStatus, HostRef>((ref, host) {
   final link = ref.watch(hostLinkProvider(host));
-  if (link == null) {
-    yield HostLinkStatus.idle;
-    return;
-  }
-  yield link.status;
-  yield* link.statuses;
+  if (link == null) return Stream.value(HostLinkStatus.idle);
+  return Stream.multi((controller) {
+    // Subscribe before sampling so a broadcast cannot slip between them.
+    // Deliver asynchronously: opening a link can emit during another provider's build.
+    final sub = link.statuses.listen(controller.add, onError: controller.addError, onDone: controller.close);
+    controller.add(link.status);
+    controller.onCancel = sub.cancel;
+  });
 });
 
 /// Display name of a host as currently known.
@@ -363,6 +365,11 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
 
   /// Gives up any backoff and connects again now.
   void retry() {
+    if (host.kind == HostKind.ssh && !ref.read(hostsProvider).loaded) {
+      // Loading the config makes the current observer build the matching link.
+      unawaited(ref.read(hostsProvider.notifier).ready);
+      return;
+    }
     final link = ref.read(hostLinkProvider(host));
     if (link == null) return;
     final phase = link.status.phase;
@@ -597,7 +604,7 @@ AsyncValue<HostConnection?> _connectionForHost(Ref ref, HostRef host) {
       final known = ref.watch(hostsProvider.select((s) => !s.loaded || s.sshById(host.id) != null));
       if (!known) return ref.watch(localConnectionProvider);
       final loaded = ref.watch(hostsProvider.select((s) => s.loaded));
-      if (!loaded) return const AsyncLoading();
+      if (!loaded) return ref.watch(hostsProvider.select((s) => s.readError)) ?? const AsyncLoading();
       return ref.watch(remoteConnectionProvider(host));
     case HostKind.relay:
       return ref.watch(remoteConnectionProvider(host));
