@@ -61,13 +61,18 @@ static int guest_dir(const char *path) {
   return S_ISDIR(s.mode) ? 0 : ENOTDIR;
 }
 static int prepare_devices(void) {
-  static const struct { const char *path; unsigned minor; } devices[] = {
-    {"/dev/null", DEV_NULL_MINOR}, {"/dev/zero", DEV_ZERO_MINOR},
-    {"/dev/random", DEV_RANDOM_MINOR}, {"/dev/urandom", DEV_URANDOM_MINOR}
+  // /dev/ptmx (5:2) is how a process asks the guest kernel for a pty pair.
+  // Without it posix_openpt() fails with ENOENT and the terminal never starts.
+  // iSH's devpts only resolves numeric paths, so the node has to live here.
+  static const struct { const char *path; int major; unsigned minor; } devices[] = {
+    {"/dev/null", MEM_MAJOR, DEV_NULL_MINOR}, {"/dev/zero", MEM_MAJOR, DEV_ZERO_MINOR},
+    {"/dev/random", MEM_MAJOR, DEV_RANDOM_MINOR}, {"/dev/urandom", MEM_MAJOR, DEV_URANDOM_MINOR},
+    {"/dev/ptmx", TTY_ALTERNATE_MAJOR, DEV_PTMX_MINOR},
+    {"/dev/tty", TTY_ALTERNATE_MAJOR, DEV_TTY_MINOR}
   };
   for (size_t i = 0; i < sizeof devices / sizeof devices[0]; ++i) {
     int e = generic_mknodat(AT_PWD, devices[i].path, S_IFCHR | 0666,
-                           dev_make(MEM_MAJOR, devices[i].minor));
+                           dev_make(devices[i].major, devices[i].minor));
     if (e && e != _EEXIST) return host_error(e);
   }
   return 0;
