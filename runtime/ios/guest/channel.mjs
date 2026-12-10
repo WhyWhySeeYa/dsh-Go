@@ -40,14 +40,23 @@ export class SerialGuestChannel {
   // channel.exec must synchronously return an operation before starting async IO.
   // operation.finished includes stream EOF and actual native resource cleanup.
   // operation.signal sends TERM/KILL independently of the execution queue.
-  execute(request, { signal, graceMs, output } = {}) {
+  execute(request, { signal, graceMs, output, onOperation } = {}) {
     if (!timerRange(graceMs)) throw new TypeError('Invalid guest termination grace');
     if (this.#fault) return Promise.reject(this.#fault);
     if (this.#closed) return Promise.reject(new GuestChannelFault('Guest channel has closed'));
     if (signal?.aborted) return Promise.reject(cancelled());
+    // The shared kernel has one mount namespace and one admitted job. Do not
+    // queue work behind a shell that can remain alive indefinitely.
+    const terminal = request.terminal !== undefined;
+    const busy = this.#active?.request.terminal || this.#queue.some(job => job.request.terminal);
+    if (busy || (terminal && (this.#active || this.#queue.length))) {
+      return Promise.reject(Object.assign(new Error('iOS Linux 同时只能运行一个任务，请先关闭终端或等待当前命令结束。'), {
+        code: 'ERR_IOS_GUEST_TERMINAL_BUSY',
+      }));
+    }
     const completion = Promise.withResolvers();
     completion.promise.catch(() => {});
-    const job = { request, signal, graceMs, output, completion, phase: 'queued', timers: [] };
+    const job = { request, signal, graceMs, output, onOperation, completion, phase: 'queued', timers: [] };
     job.abort = () => this.#cancel(job);
     signal?.addEventListener('abort', job.abort, { once: true });
     this.#queue.push(job);
@@ -97,6 +106,7 @@ export class SerialGuestChannel {
       job.phase = 'running';
       try {
         job.operation = this.#channel.exec(job.request, job.output);
+        job.onOperation?.(job.operation);
         if (job.cancelling) this.#cancelRunning(job);
         // The native transport cannot manufacture resourcesSettled from an HTTP
         // response or the process leader's early exit callback.

@@ -1,9 +1,10 @@
 // Drives thirteen real approval/guest rounds on the iOS Simulator, including
-// denial, per-call root grants, cancellation and persisted approval records.
+// denial, per-call root grants, cancellation and persisted approval records,
+// then runs a real user terminal through the installed guest's PTY.
 // The synthetic model chooses tools; the production approval chain decides them.
 //
 //   node guest-drive.mjs --simulator <udid> --smoke <binary> --frameworks <dir> --runtime <tree> \
-//     --work <new dir> --ws <dir holding the ws package>
+//     --work <new dir> --ws <dir holding the ws package> --rootfs <installed rootfs>
 //
 // The Simulator shares this Mac's filesystem and loopback, which is what makes this work.
 import { spawn } from 'node:child_process';
@@ -15,6 +16,7 @@ import { readFile, stat, rm } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { startGuestModel } from './guest-model.mjs';
+import { runGuestTerminal } from './guest-terminal.mjs';
 import assert from 'node:assert/strict';
 import {verifyApproval,verifyAudit} from './guest-assertions.mjs';
 import { createRequire } from 'node:module';
@@ -55,7 +57,8 @@ async function main() {
     // Trusted test host only: rootfs was published by the production Swift installer.
     const rootfs = realpathSync(values.rootfs);
     const marker = JSON.parse(await readFile(join(rootfs, 'installed.json'), 'utf8'));
-    assert.equal(marker.version, '3.24.4');
+    const alpineVersion = '3.24.4';
+    assert.equal(marker.version, alpineVersion);
     assert.equal(marker.archiveSHA256, '4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de');
     for (const name of ['data', 'meta.db']) assert.ok(existsSync(join(rootfs, name)));
     const guestTemporary=join(work,'guest-tmp');mkdirSync(guestTemporary,{mode:0o700});
@@ -328,7 +331,13 @@ async function main() {
       let session;
       for(const mode of ['deny','identity','osrelease','apkpath','pipeline','full','rootreadonly','rootdeny','rootallow','rootafter','exit','cancel','after'])session=await round(ready,mode,session);
       // Every sensitive call requested a fresh approval. allowed-once did not become a standing grant.
-      assert.equal(report.approvals,15);report.status='PASS';report.stage='complete';
+      assert.equal(report.approvals,15);
+      report.stage = 'terminal';
+      const diagnostic = diagnostics.startRound('terminal');
+      report.terminal = { status: 'BLOCKED', stage: 'login', layer: 'terminal/create + terminal/attach' };
+      await runGuestTerminal({ WebSocket, baseUrl: ready.baseUrl, login: () => login(ready, diagnostic),
+        diagnostic, sessionId: session, version: alpineVersion, evidence: report.terminal });
+      report.status='PASS';report.stage='complete';
     } catch (error) { diagnostics.failure('round-error', error); }
     await cleanup(); cleanup = async () => {};
     report.modelRequests = model.requests.map(row => ({ scenario: safeScenario(row.scenario), requestedTool: safeTool(row.requestedTool) }));

@@ -46,6 +46,15 @@ int dsh_guest_start_with_permissions(const struct dsh_guest_request *request,
   (void)root_writable;
   return dsh_guest_start_with_clock(request, output, context, id, clock, clock_context);
 }
+int dsh_guest_start_terminal(const struct dsh_guest_request *request,
+    dsh_guest_output output, void *context, uint64_t *id, int *pid,
+    unsigned cols, unsigned rows, double (*clock)(void *), void *clock_context) {
+  (void)pid; (void)cols; (void)rows;
+  return dsh_guest_start_with_clock(request, output, context, id, clock, clock_context);
+}
+int dsh_guest_resize(uint64_t id, unsigned cols, unsigned rows) {
+  (void)id; (void)cols; (void)rows; abort();
+}
 enum dsh_guest_state dsh_guest_status(void) { return DSH_GUEST_COLD; }
 int dsh_guest_ack(uint64_t id, int stream, uint64_t end) {
   (void)id; (void)stream; (void)end; abort();

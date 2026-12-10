@@ -25,4 +25,5 @@ int dsh_job_bridge_abandoned(dsh_job_bridge *);
 void dsh_job_bridge_cancel_requested(dsh_job_bridge *);
 int dsh_job_bridge_stdin_write(dsh_job_bridge *, uint64_t, const void *, size_t, size_t *);
 int dsh_job_bridge_stdin_close(dsh_job_bridge *, uint64_t);
+int dsh_job_bridge_resize(dsh_job_bridge *, unsigned cols, unsigned rows);
 #endif

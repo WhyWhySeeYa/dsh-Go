@@ -360,3 +360,124 @@ diff --git a/fs/mount.c b/fs/mount.c
 +        }
 @@ -1116,0 +1133 @@
 +        gpf_complete:;
+--- a/fs/pty.c
++++ b/fs/pty.c
+@@ -72,8 +72,17 @@
+ static int pty_slave_close(struct tty *tty) {
++#ifdef DSH_IOS_GUEST_CONFINED
++    // tty_close unlinked this fd. Forked tgroups retain controlling-tty
++    // references until wait/reap; these are NOT open slave descriptors.
++    lock(&tty->fds_lock);
++    bool last_fd = list_empty(&tty->fds);
++    unlock(&tty->fds_lock);
++    if (last_fd) {
++#else
+     // If userland's reference count on the pty slave will go to 0,
+     // hang up the pty master.  But the session leader may have a
+     // reference, and the pty master always has a reference.
+     if (tty->refcount - 1 == (tty->session ? 2 : 1)) {
++#endif
+         pty_hangup_other(tty);
+     }
+     return 0;
+--- a/fs/tty.h
++++ b/fs/tty.h
+@@ -126,0 +127,3 @@
++#ifdef DSH_IOS_GUEST_CONFINED
++    uint64_t dsh_job_id; // immutable owning guest generation, never a host PID
++#endif
+--- a/fs/tty.c
++++ b/fs/tty.c
+@@ -31,0 +32,3 @@
++#ifdef DSH_IOS_GUEST_CONFINED
++    tty->dsh_job_id = current ? current->dsh_job_id : 0;
++#endif
+@@ -257,0 +261,21 @@
++
++#ifdef DSH_IOS_GUEST_CONFINED
++// pids_lock pins all memberships through validation AND delivery. A foreground
++// number can be stale or supplied by guest tcsetpgrp; never trust it alone.
++static int dsh_tty_group_locked(struct tty *tty, pid_t_ pgid, int sig) {
++    if (!tty->dsh_job_id || tty->session <= 1 || pgid <= 1 || pgid > MAX_PID)
++        return _EPERM;
++    struct pid *pid = pid_get(pgid);
++    if (!pid || list_empty(&pid->pgroup)) return _ESRCH;
++    struct tgroup *group;
++    int err = _EPERM;
++    list_for_each_entry(&pid->pgroup, group, pgroup) {
++        struct task *leader = group->leader;
++        if (leader->pid <= 1 || leader->dsh_job_id != tty->dsh_job_id ||
++            group->sid != tty->session || group->tty != tty) continue;
++        if (sig) send_signal(leader, sig, SIGINFO_NIL);
++        err = 0;
++    }
++    return err;
++}
++#endif
+@@ -355,0 +380,5 @@
++#ifdef DSH_IOS_GUEST_CONFINED
++                // A single slave write may exceed an entire master buffer.
++                // Wake its reader BEFORE sleeping for more space.
++                notify(&tty->produced);
++#endif
+@@ -377 +406,6 @@
+-            if (sigset_has(queue, sig))
++            if (sigset_has(queue, sig)) {
++#ifdef DSH_IOS_GUEST_CONFINED
++                lock(&pids_lock);
++                dsh_tty_group_locked(tty, tty->fg_group, sig);
++                unlock(&pids_lock);
++#else
+@@ -378,0 +413,2 @@
++#endif
++            }
+@@ -395,0 +432,17 @@
++
++#ifdef DSH_IOS_GUEST_CONFINED
++// Trusted host-owned raw master only. The slave is never nested under the
++// master lock (canonical echo takes the opposite order). Pinned tty_read tests
++// hangup before buffered bytes, so is not a valid drain for this endpoint.
++ssize_t dsh_pty_read_ready(struct fd *fd, void *buf, size_t capacity) {
++    struct tty *tty = fd->tty;
++    lock(&tty->lock);
++    ssize_t count = tty->hung_up ? 0 : _EAGAIN;
++    if (tty->bufsize) {
++        count = tty->bufsize < capacity ? tty->bufsize : capacity;
++        tty_read_into_buf(tty, buf, count);
++    }
++    unlock(&tty->lock);
++    return count;
++}
++#endif
+@@ -725,0 +779,18 @@
++#ifdef DSH_IOS_GUEST_CONFINED
++    if (cmd == TIOCSWINSZ_) {
++        // Serialize foreground choice with setpgid, tcsetpgrp and exit. Do
++        // not take pids_lock under either tty lock (slave echo nests master).
++        struct tty *slave = get_slave_side_tty(tty);
++        lock(&pids_lock);
++        lock(&slave->lock);
++        struct winsize_ ws = *(struct winsize_ *)arg;
++        bool changed = memcmp(&slave->winsize, &ws, sizeof(ws)) != 0;
++        if (slave->hung_up) err = _EIO;
++        else slave->winsize = ws;
++        unlock(&slave->lock);
++        if (!err && changed && slave->fg_group)
++            err = dsh_tty_group_locked(slave, slave->fg_group, SIGWINCH_);
++        unlock(&pids_lock);
++        return err;
++    }
++#endif
+@@ -763,0 +835,10 @@
++#ifdef DSH_IOS_GUEST_CONFINED
++            if (current->group->tty != tty || current->group->sid != tty->session)
++                err = _ENOTTY;
++            else {
++                pid_t_ pgid = *(pid_t_ *)arg;
++                err = dsh_tty_group_locked(tty, pgid, 0);
++                if (!err) tty->fg_group = pgid;
++            }
++            unlock(&pids_lock);
++#else
+@@ -772,0 +854 @@
++#endif

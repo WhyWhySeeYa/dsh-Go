@@ -31,6 +31,15 @@ int dsh_guest_start_with_permissions(const struct dsh_guest_request *r, dsh_gues
   (void)r; (void)o; (void)c; (void)j; (void)w; (void)now; (void)clock;
   return ENOSYS;
 }
+int dsh_guest_start_terminal(const struct dsh_guest_request *r, dsh_guest_output o,
+    void *c, uint64_t *j, int *pid, unsigned cols, unsigned rows,
+    double (*now)(void *), void *clock) {
+  (void)r; (void)o; (void)c; (void)j; (void)pid; (void)cols; (void)rows;
+  (void)now; (void)clock; return ENOSYS;
+}
+int dsh_guest_resize(uint64_t id, unsigned cols, unsigned rows) {
+  (void)id; (void)cols; (void)rows; return ENOSYS;
+}
 int dsh_guest_wait(uint64_t id, unsigned ms, struct dsh_guest_result *out) {
   (void)id; (void)ms; (void)out; return ENOSYS;
 }

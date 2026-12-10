@@ -80,7 +80,7 @@ struct Owner {
   std::unique_ptr<RootIdentity> root_identity;
   std::shared_ptr<Job> active;
   std::shared_ptr<Job> finishing; // Kept visible to cleanup during an exit callback.
-  std::pair<Owner *, int> methods[6];
+  std::pair<Owner *, int> methods[7];
 };
 void retain(Owner *o) { o->refs.fetch_add(1, std::memory_order_relaxed); }
 void release(Owner *o) {
@@ -107,6 +107,8 @@ struct Job {
   bool done = false, exit_sent = false, abandoned = false;
   bool close_stdin = false, cancel = false, kill = false;
   bool read_only = false, root_writable = false;
+  unsigned cols = 0, rows = 0; // Immutable start geometry; cols == 0 selects pipes.
+  int pid = 0; // Guest PID from a successful terminal start, published with native_id.
   uint64_t root_device = 0, root_inode = 0;
   int delivery_error = 0, error = 0;
   dsh_guest_result result{-1, 0, 0};
@@ -151,10 +153,26 @@ bool property_string(napi_env env, napi_value object, const char *name, std::str
   return napi_get_named_property(env, object, name, &value) == napi_ok &&
          string(env, value, out, 4096) && !out.empty();
 }
+bool has_own(napi_env env, napi_value object, const char *name, bool &own) {
+  napi_value key;
+  return napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &key) == napi_ok &&
+         napi_has_own_property(env, object, key, &own) == napi_ok;
+}
+bool dimension(napi_env env, napi_value value, unsigned min, unsigned max, unsigned &out) {
+  double n;
+  // Check range (including NaN/infinities) before casting. N-API integer
+  // getters would silently truncate fractions and wrap large numbers.
+  if (napi_get_value_double(env, value, &n) != napi_ok || !(min <= n && n <= max) ||
+      n != static_cast<unsigned>(n)) return false;
+  out = static_cast<unsigned>(n);
+  return true;
+}
+bool terminal_size(napi_env env, napi_value cols, napi_value rows, unsigned &width, unsigned &height) {
+  return dimension(env, cols, 2, 500, width) && dimension(env, rows, 1, 200, height);
+}
 bool identity_number(napi_env env, napi_value object, const char *name, uint64_t &out) {
-  napi_value key; bool own = false; std::string value;
-  if (napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &key) != napi_ok ||
-      napi_has_own_property(env, object, key, &own) != napi_ok || !own ||
+  bool own = false; std::string value;
+  if (!has_own(env, object, name, own) || !own ||
       !property_string(env, object, name, value) || value.size() > 20) return false;
   if (value.size() > 1 && value[0] == '0') return false;
   auto parsed = std::from_chars(value.data(), value.data() + value.size(), out);
@@ -213,7 +231,7 @@ void abandon(const std::shared_ptr<Job> &job, int error) {
 int output(void *context, int stream, uint64_t end, const void *bytes, size_t size) {
   auto *job = static_cast<Job *>(context);
   auto *o = job->owner;
-  if ((stream != 1 && stream != 2) || !size || size > 65536 || end < size) return EINVAL;
+  if (stream < 1 || stream > (job->cols ? 1 : 2) || !size || size > 65536 || end < size) return EINVAL;
   try {
     auto chunk = std::make_shared<Chunk>();
     chunk->start = end - size;
@@ -236,7 +254,7 @@ int output(void *context, int stream, uint64_t end, const void *bytes, size_t si
 }
 void coordinate(std::shared_ptr<Job> job) {
   auto *o = job->owner;
-  int error = 0;
+  int error = 0, pid = 0;
   uint64_t native_id = 0;
   try {
     auto protected_paths = pointers(job->protected_paths);
@@ -257,15 +275,20 @@ void coordinate(std::shared_ptr<Job> job) {
       auto argv = pointers(job->argv), env = pointers(job->env);
       dsh_guest_request request{argv.data(), job->argv.size(), env.data(), job->env.size(),
           job->cwd.c_str(), job->workspace.c_str(), job->temporary.c_str(), job->read_only ? 1 : 0};
-      error = dsh_guest_start_with_permissions(&request, output, job.get(), &native_id,
-          job->root_writable ? 1 : 0,
-          job->clock.value.now_ms, job->clock.value.context);
+      if (job->cols) {
+        error = dsh_guest_start_terminal(&request, output, job.get(), &native_id, &pid,
+            job->cols, job->rows, job->clock.value.now_ms, job->clock.value.context);
+      } else {
+        error = dsh_guest_start_with_permissions(&request, output, job.get(), &native_id,
+            job->root_writable ? 1 : 0, job->clock.value.now_ms, job->clock.value.context);
+      }
     }
   } catch (const std::bad_alloc &) { error = ENOMEM; }
   bool cancelled, killed, dropped, stdin_closed;
   {
     std::lock_guard<std::mutex> lock(o->mutex);
     job->native_id = native_id;
+    job->pid = pid;
     job->start_ready = true;
     job->started = !error;
     cancelled = job->cancel; killed = job->kill;
@@ -331,13 +354,20 @@ void dispatch(uv_async_t *handle) {
   bool started = false;
   {
     std::lock_guard<std::mutex> lock(o->mutex);
-    if (o->closed || !(job = o->active)) return;
+    // A wake left by the previous job must not dispatch this job's output or
+    // exit before its started event (and terminal PID) is ready to publish.
+    if (o->closed || !(job = o->active) || !job->start_ready) return;
     if (job->started && !job->start_sent) { job->start_sent = true; started = true; }
   }
   napi_handle_scope scope;
   if (napi_open_handle_scope(o->env, &scope) != napi_ok) { abandon(job, EIO); return; }
   napi_value event;
-  if (started && (!event_base(o->env, job, "started", event) || !invoke(job, event))) abandon(job, EIO);
+  if (started) {
+    napi_value pid;
+    if (!event_base(o->env, job, "started", event) ||
+        (job->cols && (napi_create_int32(o->env, job->pid, &pid) != napi_ok || !set(o->env, event, "pid", pid))) ||
+        !invoke(job, event)) abandon(job, EIO);
+  }
   for (int stream = 1; stream <= 2; ++stream) {
     std::shared_ptr<Chunk> chunk;
     {
@@ -432,13 +462,26 @@ napi_value start(napi_env env, napi_callback_info info) {
     // Trusted channel supplies this only after a separate per-call root grant.
     // Missing means false, including for a writable workspace.
     bool has_root_writable = false;
-    napi_value root_writable, root_writable_key;
-    if (napi_create_string_utf8(env, "rootWritable", NAPI_AUTO_LENGTH, &root_writable_key) != napi_ok ||
-        napi_has_own_property(env, args[0], root_writable_key, &has_root_writable) != napi_ok ||
+    napi_value root_writable;
+    if (!has_own(env, args[0], "rootWritable", has_root_writable) ||
         (has_root_writable &&
          (napi_get_named_property(env, args[0], "rootWritable", &root_writable) != napi_ok ||
           napi_get_value_bool(env, root_writable, &job->root_writable) != napi_ok)))
       return fail(env, EINVAL, "rootWritable must be a boolean when present");
+    bool has_terminal = false;
+    if (!has_own(env, args[0], "terminal", has_terminal)) return fail(env, EINVAL, "invalid terminal option");
+    if (has_terminal) {
+      if (job->root_writable) return fail(env, EINVAL, "terminal does not allow rootWritable");
+      napi_value terminal, cols, rows;
+      bool array;
+      if (napi_get_named_property(env, args[0], "terminal", &terminal) != napi_ok ||
+          napi_typeof(env, terminal, &type) != napi_ok || type != napi_object ||
+          napi_is_array(env, terminal, &array) != napi_ok || array ||
+          napi_get_named_property(env, terminal, "cols", &cols) != napi_ok ||
+          napi_get_named_property(env, terminal, "rows", &rows) != napi_ok ||
+          !terminal_size(env, cols, rows, job->cols, job->rows))
+        return fail(env, EINVAL, "terminal requires integer cols (2..500) and rows (1..200)");
+    }
     if (job->root_writable &&
         (!identity_number(env, args[0], "expectedRootDevice", job->root_device) ||
          !identity_number(env, args[0], "expectedRootInode", job->root_inode)))
@@ -528,7 +571,18 @@ napi_value control(napi_env env, napi_callback_info info) {
     if (!error) { napi_value value; napi_create_uint32(env, static_cast<uint32_t>(written), &value); return value; }
   } else if (entry->second == 6) {
     abandon(job, ECANCELED);
+  } else if (entry->second == 7) {
+    unsigned cols, rows;
+    if (argc != 3 || !terminal_size(env, args[1], args[2], cols, rows))
+      return fail(env, EINVAL, "resize requires integer cols (2..500) and rows (1..200)");
+    if (!job->cols) return fail(env, ENOTTY, "guest task has no terminal");
+    { std::lock_guard<std::mutex> lock(o->mutex); native_id = job->native_id; }
+    if (!native_id) return fail(env, EAGAIN, "guest terminal is starting");
+    error = dsh_guest_resize(native_id, cols, rows);
   } else {
+    // Closing the input pipe may be deferred until start. A PTY has no
+    // independent input end, so never latch or forward stdinClose for it.
+    if (entry->second == 3 && job->cols) return fail(env, ENOTSUP, "cannot close input on a terminal");
     { std::lock_guard<std::mutex> lock(o->mutex);
       native_id = job->native_id;
       if (entry->second == 3) job->close_stdin = true;
@@ -631,16 +685,16 @@ napi_value init(napi_env env, napi_value exports) {
     uv_close(reinterpret_cast<uv_handle_t *>(&o->async), closed);
     return fail(env, EIO, "cannot register guest cleanup");
   }
-  const char *names[] = {"ack", "stdinWrite", "stdinClose", "cancel", "kill", "abandon"};
-  napi_property_descriptor properties[9]{};
+  const char *names[] = {"ack", "stdinWrite", "stdinClose", "cancel", "kill", "abandon", "resize"};
+  napi_property_descriptor properties[10]{};
   properties[0] = {"start", nullptr, start, nullptr, nullptr, nullptr, napi_default, o};
   properties[1] = {"status", nullptr, status, nullptr, nullptr, nullptr, napi_default, nullptr};
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < 7; ++i) {
     o->methods[i] = {o, i + 1};
     properties[i + 2] = {names[i], nullptr, control, nullptr, nullptr, nullptr, napi_default, &o->methods[i]};
   }
-  properties[8] = {"rootIdentity", nullptr, root_identity, nullptr, nullptr, nullptr, napi_default, o};
-  if (napi_define_properties(env, exports, 9, properties) != napi_ok) return fail(env, EIO, "cannot expose guest methods");
+  properties[9] = {"rootIdentity", nullptr, root_identity, nullptr, nullptr, nullptr, napi_default, o};
+  if (napi_define_properties(env, exports, 10, properties) != napi_ok) return fail(env, EIO, "cannot expose guest methods");
   return exports;
 }
 } // namespace

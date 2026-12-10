@@ -216,7 +216,34 @@ EDITS = {'runtime/ohos/process/index.mjs': (('  get temporaryRoot() { return thi
                                                            "guestDescription(guestMetadata) : "
                                                            "'');"))}
 # Root grants exist only in exact installed-iOS replacements. Default modules stay byte-identical.
-FILES += ('runtime/ios/guest/root-grants.mjs',)
+FILES += ('runtime/ios/guest/root-grants.mjs', 'runtime/ios/guest/terminal.mjs')
+# The interactive shell is a user terminal, not an expansion of the model's
+# spawnTerminal tool. Only this installed-iOS controller calls the new seam.
+EDITS['runtime/ohos/process/index.mjs'] += (
+    ('  spawnTerminal(...args) { return this.backend.spawnTerminal(...args); }',
+     '  spawnTerminal(...args) { return this.backend.spawnTerminal(...args); }\n'
+     '  spawnUserTerminal(spec) { return this.backend.virtual.spawnUserTerminal(spec); }'),
+)
+EDITS['runtime/ohos/process/runtime.mjs'] += (
+    ('  async spawnTerminal() {',
+     '  async spawnUserTerminal(spec) {\n'
+     "    if (this.closed) throw new Error('iOS terminal owner is closed');\n"
+     "    if (!this.#guest) throw Object.assign(new Error('请先安装 Linux 环境并重启本机引擎。'), { code: 'ERR_IOS_GUEST_INSTALL_REQUIRED' });\n"
+     '    return this.#guest.spawnTerminal(spec, this.workspaceRoots);\n'
+     '  }\n\n  async spawnTerminal() {'),
+)
+EDITS['node_modules/@deepseek-ai/dsh-api-terminal-controller/lib/index.js'] = (
+    ('\t\t\treturn discoverShells(this.execution(agent).subprocess, this.config.shell, this.config.shellCandidates, signal);',
+     '\t\t\tconst { subprocess } = this.execution(agent);\n'
+     '\t\t\tif (typeof subprocess.spawnUserTerminal === "function") return [profile("/bin/sh")];\n'
+     '\t\t\treturn discoverShells(subprocess, this.config.shell, this.config.shellCandidates, signal);'),
+    ('\t\t\tconst shell = request.shellPath === void 0 ? await resolveShell(subprocess, this.config.shell, signal) : (await this.shells(agent, signal)).find((candidate) => candidate.path === request.shellPath);',
+     '\t\t\tconst guest = typeof subprocess.spawnUserTerminal === "function";\n'
+     '\t\t\tconst shell = guest ? (await this.shells(agent, signal)).find((candidate) => request.shellPath === void 0 || candidate.path === request.shellPath) :\n'
+     '\t\t\t\trequest.shellPath === void 0 ? await resolveShell(subprocess, this.config.shell, signal) : (await this.shells(agent, signal)).find((candidate) => candidate.path === request.shellPath);'),
+    ('\t\t\tconst handle = await subprocess.spawnTerminal({',
+     '\t\t\tconst handle = await (guest ? subprocess.spawnUserTerminal : subprocess.spawnTerminal).call(subprocess, {'),
+)
 EDITS['node_modules/@deepseek-ai/dsh-tool-bash/lib/index.js'] += (
     ('\t\t\t\tworkdir: {', '\t\t\t\tlinux_root_write: { type: "string", description: "Optional nonempty reason requesting one-call permission to modify the installed Linux system disk (packages/configuration). Always asks independently of workspace mode; omit for ordinary reads or workspace/tmp writes." },\n\t\t\t\tworkdir: {'),
     ('\t\t\t\tconst policy = approvedMode', '\t\t\t\tlet policy = approvedMode'),

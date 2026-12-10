@@ -59,7 +59,14 @@ int dsh_guest_start_with_clock(const struct dsh_guest_request *, dsh_guest_outpu
 int dsh_guest_start_with_permissions(const struct dsh_guest_request *,
     dsh_guest_output, void *, uint64_t *, int root_writable,
     double (*now_ms)(void *), void *clock_context);
+// Terminal jobs share the same admission and lifetime; root is always read-only.
+// pid is the guest session leader, NOT a host pid. One merged stream (1).
+int dsh_guest_start_terminal(const struct dsh_guest_request *, dsh_guest_output,
+    void *context, uint64_t *job_id, int *pid, unsigned cols, unsigned rows,
+    double (*now_ms)(void *), void *clock_context);
+int dsh_guest_resize(uint64_t id, unsigned cols, unsigned rows);
 int dsh_guest_stdin_write(uint64_t, const void *, size_t, size_t *written);
+// A PTY has no input half-close (ENOTSUP); write a terminal EOF key or cancel.
 int dsh_guest_stdin_close(uint64_t);
 int dsh_guest_ack(uint64_t, int stream, uint64_t end_offset);
 // Sends TERM now, escalates to KILL after 200 ms; stale ids cannot hit a new job.

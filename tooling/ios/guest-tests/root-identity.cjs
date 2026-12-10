@@ -23,6 +23,9 @@ if (!isMainThread) {
   const identity = native.rootIdentity(workerData.root);
   assert.deepEqual(identity, expected);
   assert.deepEqual(native.rootIdentity(workerData.root), identity);
+  // Even a matching, retained system-disk grant is invalid for a terminal.
+  assert.throws(() => native.start({ ...request(workerData, identity), terminal: { cols: 80, rows: 24 } }, () => {}),
+    { code: 'ERR_IOS_GUEST_NATIVE', errno: os.constants.errno.EINVAL });
   assert.throws(() => native.rootIdentity(workerData.work), /cannot be replaced/);
   assert.throws(() => native.start(request(workerData, { ...identity, expectedRootInode: '0' }), () => {}), /no matching retained identity/);
   parentPort.postMessage({ type: 'pinned', identity });

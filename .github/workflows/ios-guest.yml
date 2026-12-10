@@ -68,7 +68,7 @@ jobs:
           echo "IOS_GUEST_TEST_PREFIX=$prefix" >> "$GITHUB_ENV"
       - name: Check routing, approval tickets and descriptor admission without Apple code
         run: |
-          node --test tooling/ios/guest-tests/route.test.mjs tooling/ios/guest-tests/runtime.test.mjs tooling/ios/guest-tests/root-grants.test.mjs runtime/tests/ios-guest-policy.test.mjs tooling/ios/engine-smoke/guest-harness.test.mjs
+          node --test tooling/ios/guest-tests/route.test.mjs tooling/ios/guest-tests/runtime.test.mjs tooling/ios/guest-tests/root-grants.test.mjs tooling/ios/guest-tests/terminal.test.mjs runtime/tests/ios-guest-policy.test.mjs tooling/ios/engine-smoke/guest-harness.test.mjs
           python3 tooling/ios/tests/guest-admission.test.py -v
 
   guest:

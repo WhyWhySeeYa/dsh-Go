@@ -45,6 +45,9 @@ static int host_error(int e) {
     case _EACCES: return EACCES;
     case _EPERM: return EPERM;
     case _ENOEXEC: return ENOEXEC;
+    case _ENOSPC: return ENOSPC;
+    case _ENXIO: return ENXIO;
+    case _ENOTTY: return ENOTTY;
     case _ENOTDIR: return ENOTDIR;
     case _EEXIST: return EEXIST;
     case _EBUSY: return EBUSY;
@@ -246,8 +249,9 @@ static int root_readonly(int readonly) {
   else root->flags &= ~MS_READONLY_;
   return 0;
 }
-int dsh_guest_start_with_permissions(const struct dsh_guest_request *request,
-                    dsh_guest_output output, void *context, uint64_t *job_id, int root_writable, double (*now_ms)(void *), void *clock_context) {
+static int start_job(const struct dsh_guest_request *request, dsh_guest_output output,
+    void *context, uint64_t *job_id, int root_writable, int *pid,
+    unsigned cols, unsigned rows, double (*now_ms)(void *), void *clock_context) {
   if ((root_writable != 0 && root_writable != 1) || !request || !output || !job_id || !request->argc || !request->argv ||
       !request->argv[0] || request->argv[0][0] != '/' || !cwd_valid(request->cwd) ||
       !request->workspace || !request->temporary ||
@@ -262,7 +266,7 @@ int dsh_guest_start_with_permissions(const struct dsh_guest_request *request,
           state != DSH_GUEST_READY ? EIO : 0;
   dsh_root *workspace = NULL, *temporary = NULL;
   struct task *saved = current, *task = NULL;
-  struct dsh_job_stdio io = {{NULL, NULL, NULL}, {-1, -1, -1}};
+  struct dsh_job_stdio io = {.host = {-1, -1, -1}};
   uint64_t generation = 0;
   int recorded = 0;
   if (!e) {
@@ -328,7 +332,8 @@ int dsh_guest_start_with_permissions(const struct dsh_guest_request *request,
   if (!e) e = host_error(do_execve(request->argv[0], request->argc, args, env));
   if (!e) {
     fdtable_release(task->files); task->files = NULL;
-    e = dsh_job_stdio_new(&io, 0, 0);
+    e = pid ? host_error(dsh_job_pty_new(&io, cols, rows))
+            : dsh_job_stdio_new(&io, 0, 0);
   }
   if (!e) e = host_error(dsh_job_install_stdio(task, &io));
   if (!e) {
@@ -337,6 +342,7 @@ int dsh_guest_start_with_permissions(const struct dsh_guest_request *request,
   }
   if (!e) {
     *job_id = active_id; // Publish before first guest/output callback.
+    if (pid) *pid = task->pid;
     state = DSH_GUEST_RUNNING;
     e = host_error(task_start(task));
   }
@@ -346,6 +352,7 @@ int dsh_guest_start_with_permissions(const struct dsh_guest_request *request,
     if (task && task->files) { fdtable_release(task->files); task->files = NULL; }
     state = DSH_GUEST_QUARANTINED;
     *job_id = 0;
+    if (pid) *pid = 0;
   }
   // DNS/preflight failure started no task. Once mount/task construction was
   // touched, the backend cannot prove full settlement: retain the record.
@@ -353,13 +360,32 @@ int dsh_guest_start_with_permissions(const struct dsh_guest_request *request,
     int cleanup = dsh_crash_settle(&crash_guard, generation);
     if (cleanup) state = DSH_GUEST_QUARANTINED;
   }
-  current = saved;
   dsh_job_stdio_close(&io);
+  current = saved;
   if (workspace) dsh_root_free(workspace);
   if (temporary) dsh_root_free(temporary);
   pthread_mutex_unlock(&gate);
   free(args); free(env);
   return e;
+}
+int dsh_guest_start_with_permissions(const struct dsh_guest_request *request,
+    dsh_guest_output output, void *context, uint64_t *job_id, int root_writable,
+    double (*now_ms)(void *), void *clock_context) {
+  return start_job(request, output, context, job_id, root_writable, NULL, 0, 0,
+      now_ms, clock_context);
+}
+static int valid_size(unsigned cols, unsigned rows) {
+  return cols && rows && cols <= UINT16_MAX && rows <= UINT16_MAX;
+}
+int dsh_guest_start_terminal(const struct dsh_guest_request *request,
+    dsh_guest_output output, void *context, uint64_t *job_id, int *pid,
+    unsigned cols, unsigned rows, double (*now_ms)(void *), void *clock_context) {
+  if (job_id) *job_id = 0;
+  if (!pid) return EINVAL;
+  *pid = 0;
+  if (!valid_size(cols, rows)) return EINVAL;
+  return start_job(request, output, context, job_id, 0, pid, cols, rows,
+      now_ms, clock_context);
 }
 int dsh_guest_start_with_clock(const struct dsh_guest_request *request,
     dsh_guest_output output, void *context, uint64_t *job_id,
@@ -379,6 +405,14 @@ int dsh_guest_stdin_write(uint64_t id, const void *bytes, size_t count, size_t *
   pthread_mutex_lock(&gate);
   int e = active(id);
   if (!e) e = dsh_job_bridge_stdin_write(bridge, id, bytes, count, written);
+  pthread_mutex_unlock(&gate);
+  return e;
+}
+int dsh_guest_resize(uint64_t id, unsigned cols, unsigned rows) {
+  if (!valid_size(cols, rows)) return EINVAL;
+  pthread_mutex_lock(&gate);
+  int e = active(id);
+  if (!e) e = dsh_job_bridge_resize(bridge, cols, rows);
   pthread_mutex_unlock(&gate);
   return e;
 }

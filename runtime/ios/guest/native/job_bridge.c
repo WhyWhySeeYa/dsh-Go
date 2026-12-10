@@ -4,6 +4,7 @@
 #include "job_task.h"
 #include "job_threads.h"
 #include "kernel/task.h"
+#include "fs/fd.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -25,6 +26,8 @@ struct dsh_job_bridge {
   pthread_cond_t changed;
   dsh_job_threads *threads;
   struct task *supervisor;
+  struct fd *master; // owned until destroy; borrowed by the one PTY reader
+  int streams;
   uint64_t id;
   double cancelled_at;
   bool cancelled;
@@ -63,7 +66,8 @@ static void *read_output(void *argument) {
   char buf[16384];
   int error = 0;
   for (;;) {
-    ssize_t n = read(r->fd, buf, sizeof buf);
+    ssize_t n = b->master ? dsh_job_pty_read(b->master, buf, sizeof buf)
+                          : read(r->fd, buf, sizeof buf);
     if (n < 0 && errno == EINTR)
       continue;
     if (n < 0) {
@@ -94,7 +98,7 @@ static void *read_output(void *argument) {
     if (error)
       break;
   }
-  close(r->fd);
+  if (r->fd >= 0) close(r->fd); // PTY master is shared until destroy
   r->fd = -1;
   pthread_mutex_lock(&b->lock);
   if (error && !b->error)
@@ -107,16 +111,18 @@ dsh_job_bridge *dsh_job_bridge_new(dsh_job_threads *m, uint64_t id, int root,
                                    struct dsh_job_stdio *io,
                                    dsh_job_output output, void *context,
                                    double (*now_ms)(void *), void *clock_context) {
-  if (!m || !id || root <= 0 || !io || !output || io->host[0] < 0 ||
-      io->host[1] < 0 || io->host[2] < 0) {
+  if (!m || !id || root <= 0 || !io || !output ||
+      (!io->master && (io->host[0] < 0 || io->host[1] < 0 || io->host[2] < 0))) {
     errno = EINVAL;
     return NULL;
   }
-  int pipe_error = dsh_writer_sigpipe_valid(io->host[0]);
-  if (pipe_error) { errno = pipe_error; return NULL; }
-  int input_flags = fcntl(io->host[0], F_GETFL);
-  if (input_flags < 0) return NULL;
-  if (!(input_flags & O_NONBLOCK)) { errno = EINVAL; return NULL; }
+  if (!io->master) {
+    int pipe_error = dsh_writer_sigpipe_valid(io->host[0]);
+    if (pipe_error) { errno = pipe_error; return NULL; }
+    int input_flags = fcntl(io->host[0], F_GETFL);
+    if (input_flags < 0) return NULL;
+    if (!(input_flags & O_NONBLOCK)) { errno = EINVAL; return NULL; }
+  }
   if (atomic_load(&active) || (exit_hook && exit_hook != exited)) {
     errno = EBUSY;
     return NULL;
@@ -167,19 +173,30 @@ dsh_job_bridge *dsh_job_bridge_new(dsh_job_threads *m, uint64_t id, int root,
   b->supervisor = supervisor;
   b->stdin_fd = io->host[0];
   io->host[0] = -1;
+  b->master = io->master; io->master = NULL;
+  b->streams = b->master ? 1 : 2;
   b->output = output;
   b->context = context;
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < b->streams; i++) {
     b->readers[i] =
         (struct reader){.owner = b, .fd = io->host[i + 1], .stream = i + 1};
     io->host[i + 1] = -1;
   }
   exit_hook = exited;
   atomic_store(&active, b);
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < b->streams; i++) {
     pthread_t thread;
     e = dsh_job_threads_spawn(m, id, &thread, read_output, &b->readers[i]);
     if (e) {
+      if (b->master) { // Only PTY reader failed; no thread can borrow b.
+        atomic_store(&active, NULL);
+        io->master = b->master;
+        pthread_cond_destroy(&b->changed);
+        pthread_mutex_destroy(&b->lock);
+        free(b);
+        errno = e;
+        return NULL;
+      }
       pthread_mutex_lock(&b->lock);
       b->error = e;
       pthread_mutex_unlock(&b->lock);
@@ -193,7 +210,7 @@ dsh_job_bridge *dsh_job_bridge_new(dsh_job_threads *m, uint64_t id, int root,
   return b;
 }
 int dsh_job_bridge_ack(dsh_job_bridge *b, int stream, uint64_t upto) {
-  if (!b || stream < 1 || stream > 2)
+  if (!b || stream < 1 || stream > b->streams)
     return EINVAL;
   pthread_mutex_lock(&b->lock);
   struct reader *r = &b->readers[stream - 1];
@@ -241,10 +258,9 @@ int dsh_job_bridge_finish(dsh_job_bridge *b, unsigned timeout_ms, int *status) {
     nanosleep(&pause, NULL);
   }
   pthread_mutex_lock(&b->lock);
-  if (!e)
-    e = b->error ? b->error
-                 : (!b->exited || !b->readers[0].eof || !b->readers[1].eof ? EIO
-                                                                           : 0);
+  if (!e) e = b->error ? b->error : !b->exited ? EIO : 0;
+  for (int i = 0; !e && i < b->streams; i++)
+    if (!b->readers[i].eof) e = EIO;
   while (!e && !b->abandoned && (b->readers[0].delivered != b->readers[0].emitted ||
                 b->readers[1].delivered != b->readers[1].emitted)) {
     if (b->cancelled && budget_now(b) - b->cancelled_at >= timeout_ms) {
@@ -284,6 +300,14 @@ int dsh_job_bridge_finish(dsh_job_bridge *b, unsigned timeout_ms, int *status) {
 int dsh_job_bridge_destroy(dsh_job_bridge *b) {
   if (!b || !b->settled)
     return EBUSY;
+  if (b->master) {
+    struct task *saved = current;
+    current = b->supervisor;
+    int e = fd_close(b->master);
+    current = saved;
+    b->master = NULL;
+    if (e) return EIO;
+  }
   atomic_store(&active, NULL);
   pthread_cond_destroy(&b->changed);
   pthread_mutex_destroy(&b->lock);
@@ -299,17 +323,42 @@ int dsh_job_bridge_stdin_write(dsh_job_bridge *b, uint64_t id,
  int e=0;
  if(id!=b->id) e=ESTALE;
  else if(b->error || b->settled) e=EIO;
- else if(b->exited || b->stdin_fd<0) e=EPIPE;
+ else if(b->exited || b->abandoned) e=EPIPE;
+ else if(b->master) {
+  // The generation gate pins b/master across this bounded operation, but the
+  // exit_hook holds pids_lock before b->lock: never signal under b->lock.
+  pthread_mutex_unlock(&b->lock);
+  struct task *saved = current;
+  current = b->supervisor;
+  e = dsh_job_pty_write(b->master, bytes, size, written);
+  current = saved;
+  return e;
+ }
+ else if(b->stdin_fd<0) e=EPIPE;
  else {
   e=dsh_writer_sigpipe_valid(b->stdin_fd);
   if(!e) { ssize_t n=dsh_pipe_write_nosignal(b->stdin_fd,bytes,size); if(n<0) e=errno; else *written=(size_t)n; }
  }
  pthread_mutex_unlock(&b->lock); return e;
 }
+int dsh_job_bridge_resize(dsh_job_bridge *b, unsigned cols, unsigned rows) {
+  pthread_mutex_lock(&b->lock);
+  int e = !b->master ? ENOTTY : b->error || b->settled ? EIO :
+          b->exited || b->abandoned ? EPIPE : 0;
+  pthread_mutex_unlock(&b->lock);
+  if (!e) {
+    struct task *saved = current;
+    current = b->supervisor;
+    e = dsh_job_pty_resize(b->master, cols, rows);
+    current = saved;
+  }
+  return e;
+}
 int dsh_job_bridge_stdin_close(dsh_job_bridge *b,uint64_t id) {
  if(!b) return EINVAL;
  pthread_mutex_lock(&b->lock); int e=0;
  if(id!=b->id) e=ESTALE;
+ else if(b->master) e=ENOTSUP; // a PTY cannot close input separately from output
  else if(b->stdin_fd>=0) { int fd=b->stdin_fd; b->stdin_fd=-1; if(close(fd)) e=errno; }
  pthread_mutex_unlock(&b->lock); return e;
 }
